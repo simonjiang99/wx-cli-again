@@ -66,7 +66,7 @@ fn session_source_mtime() -> u64 {
         .max(file_mtime_ns(&shm))
 }
 
-pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()> {
+pub fn cmd_watch(interval_ms: u64, limit: usize, jsonl: bool, opts: OutputOpts) -> Result<()> {
     let interval = Duration::from_millis(interval_ms.max(200));
     let mut state = load_state();
     let mut last_mtime = session_source_mtime();
@@ -101,16 +101,19 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
         }
         last_mtime = mt;
 
-        let resp = transport::send(Request::NewMessages {
+        // 偶发错误（daemon 重启中 / 单次查询失败）不应带崩整个 watch 循环
+        let resp = match transport::send(Request::NewMessages {
             state: Some(state.clone()),
             limit,
             with_meta: false,
             debug_source: false,
-        })?;
-        if !resp.ok {
-            eprintln!("watch error: {}", resp.error.unwrap_or_default());
-            continue;
-        }
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("watch 查询失败（继续轮询）: {:#}", e);
+                continue;
+            }
+        };
 
         if let Some(obj) = resp.data.get("new_state").and_then(|v| v.as_object()) {
             state = obj
@@ -130,7 +133,19 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
             continue;
         }
 
-        if opts.json {
+        if jsonl {
+            if let Some(arr) = messages.as_array() {
+                use std::io::Write;
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                for m in arr {
+                    if let Ok(line) = serde_json::to_string(m) {
+                        let _ = writeln!(out, "{line}");
+                    }
+                }
+                let _ = out.flush();
+            }
+        } else if opts.json {
             let _ = print_value(&messages, &super::output::resolve(true));
         } else {
             // 逐条打印一行摘要

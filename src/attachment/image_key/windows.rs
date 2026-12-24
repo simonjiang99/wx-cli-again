@@ -1,11 +1,17 @@
 //! Windows V2 image AES key 提取。
 //!
-//! 扫 `Weixin.exe` 进程内存，匹配模式 `[A-Za-z0-9]{32}` / `[A-Za-z0-9]{16}`，
-//! 然后用 V2 模板 AES block 反验，控制 false positive。
+//! 主路径（零内存盲扫）：递归扫描 `%APPDATA%\Tencent\xwechat`（及 `db_dir` 上级目录）
+//! 下的 `key_<uin>_*.statistic` 文件，提取 `uin` 后按
+//! `md5(str(uin) + wxid).hex()[:16]` 派生 AES key（`xor_key = uin & 0xFF`），
+//! 并用 V2 模板密文块反验。
+//!
+//! 兜底路径：扫描所有 `Weixin.exe` / `WeChat.exe` 进程内存（优先可写页，回退到可读页），
+//! 支持放宽边界的 ASCII 与 UTF-16LE 字母数字候选。
 
-use anyhow::{bail, Context, Result};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use anyhow::{bail, Result};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -14,22 +20,23 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Memory::{
-    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_NOACCESS, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY,
+    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 
 use crate::config;
 
 use super::{
-    ascii_alnum_candidates, attach_root_for_db_dir, configured_db_dir_for_wxid,
-    derive_xor_key_from_v2_dat, find_v2_template_ciphertexts, verify_aes_key, ImageKeyMaterial,
-    ImageKeyProvider,
+    attach_root_for_db_dir, configured_db_dir_for_wxid, derive_xor_key_from_v2_dat,
+    find_v2_template_ciphertexts, normalize_wxid, verify_aes_key, wxid_from_db_dir,
+    ImageKeyMaterial, ImageKeyProvider,
 };
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
-const MAX_REGION_SIZE: usize = 50 * 1024 * 1024;
+const MAX_REGION_SIZE: usize = 256 * 1024 * 1024;
+const MAX_KVCOMM_DEPTH: usize = 6;
 
 pub struct WindowsImageKeyProvider {
     configured_db_dir: Result<PathBuf, String>,
@@ -61,57 +68,235 @@ impl ImageKeyProvider for WindowsImageKeyProvider {
             .map_err(|err| anyhow::anyhow!("读取 config.db_dir 失败: {}", err))?;
         let db_dir = configured_db_dir_for_wxid(configured_db_dir, wxid);
         let attach_dir = attach_root_for_db_dir(&db_dir);
-        let key = derive_key_for_paths(&attach_dir)?;
+        let key = derive_key_for_paths(&db_dir, &attach_dir, wxid)?;
         self.cache.lock().unwrap().insert(cache_key, key);
         Ok(key)
     }
 }
 
-fn derive_key_for_paths(attach_dir: &std::path::Path) -> Result<ImageKeyMaterial> {
+fn derive_key_for_paths(
+    db_dir: &Path,
+    attach_dir: &Path,
+    requested_wxid: &str,
+) -> Result<ImageKeyMaterial> {
     let templates = find_v2_template_ciphertexts(attach_dir, 3, 64)?;
     if templates.is_empty() {
         bail!("在 {} 下找不到 V2 模板文件", attach_dir.display());
     }
+
+    // 主路径：通过磁盘 key_<uin>_*.statistic 文件派生
+    if let Some(found) = find_via_kvcomm_windows(db_dir, requested_wxid, &templates) {
+        return Ok(found);
+    }
+
+    // 兜底路径：扫描所有微信进程内存
     let xor_key = derive_xor_key_from_v2_dat(attach_dir, 10, 3)?
         .map(|(key, _, _)| key)
         .unwrap_or(0x88);
 
-    let pid = find_wechat_pid().context("找不到 Weixin.exe 进程，请确认微信正在运行")?;
-    let process = unsafe {
-        OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
-            .context("OpenProcess 失败，请以管理员权限运行")?
-    };
-
-    let aes_key = scan_memory_for_key(process, &templates);
-    unsafe {
-        let _ = CloseHandle(process);
+    let pids = find_wechat_pids();
+    if pids.is_empty() {
+        bail!("找不到 Weixin.exe 进程，请确认微信正在运行");
     }
 
-    Ok(ImageKeyMaterial {
-        aes_key: aes_key?,
-        xor_key,
-    })
+    let mut seen = HashSet::<[u8; 16]>::new();
+    let mut opened_any = false;
+    let mut last_open_err: Option<String> = None;
+
+    for writable_only in [true, false] {
+        for &pid in &pids {
+            let process = match unsafe {
+                OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
+            } {
+                Ok(handle) => handle,
+                Err(err) => {
+                    last_open_err = Some(format!("PID {}: {}", pid, err));
+                    continue;
+                }
+            };
+            opened_any = true;
+
+            let scan_res = scan_memory_for_key(process, &templates, writable_only, &mut seen);
+            unsafe {
+                let _ = CloseHandle(process);
+            }
+
+            if let Some(aes_key) = scan_res? {
+                return Ok(ImageKeyMaterial { aes_key, xor_key });
+            }
+        }
+    }
+
+    if !opened_any {
+        bail!(
+            "OpenProcess 失败，请以管理员权限运行 ({})",
+            last_open_err.unwrap_or_default()
+        );
+    }
+
+    bail!(
+        "Windows 磁盘派生与进程内存里都没有找到可验证的 V2 AES key（已扫描 {} 个微信进程）",
+        pids.len()
+    )
 }
 
-fn find_wechat_pid() -> Option<u32> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()? };
+fn find_via_kvcomm_windows(
+    db_dir: &Path,
+    requested_wxid: &str,
+    templates: &[[u8; 16]],
+) -> Option<ImageKeyMaterial> {
+    let wxids = collect_wxid_candidates(db_dir, requested_wxid);
+    if wxids.is_empty() {
+        return None;
+    }
+
+    let mut checked_codes = BTreeSet::<u32>::new();
+    for root in kvcomm_search_roots(db_dir) {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut codes = BTreeSet::<u32>::new();
+        collect_kvcomm_codes_recursive(&root, 0, &mut codes);
+        for &code in &codes {
+            if !checked_codes.insert(code) {
+                continue;
+            }
+            for wxid in &wxids {
+                let candidate = derive_image_key_material(code, wxid);
+                if verify_aes_key(&candidate.aes_key, templates) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn kvcomm_search_roots(db_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let base = PathBuf::from(appdata).join("Tencent");
+        push_unique(base.join("xwechat"));
+        push_unique(base.join("WeChat"));
+    }
+    if let Some(config_dir) = dirs::config_dir() {
+        push_unique(config_dir.join("Tencent").join("xwechat"));
+    }
+    if let Some(acct_dir) = db_dir.parent() {
+        if let Some(files_root) = acct_dir.parent() {
+            if let Some(parent) = files_root.parent() {
+                push_unique(parent.join("app_data").join("net").join("kvcomm"));
+            }
+        }
+        push_unique(acct_dir.to_path_buf());
+    }
+    roots
+}
+
+fn is_skipped_kvcomm_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "msg" | "db_storage" | "cache" | "temp" | "file" | "video" | "image" | "voice"
+    )
+}
+
+fn collect_kvcomm_codes_recursive(dir: &Path, depth: usize, codes: &mut BTreeSet<u32>) {
+    if depth > MAX_KVCOMM_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if !is_skipped_kvcomm_dir(name) {
+                collect_kvcomm_codes_recursive(&path, depth + 1, codes);
+            }
+            continue;
+        }
+        if !name.ends_with(".statistic") {
+            continue;
+        }
+        let Some(rest) = name.strip_prefix("key_") else {
+            continue;
+        };
+        let Some((code, _)) = rest.split_once('_') else {
+            continue;
+        };
+        if let Ok(code) = code.parse::<u32>() {
+            codes.insert(code);
+        }
+    }
+}
+
+fn collect_wxid_candidates(db_dir: &Path, requested_wxid: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        let s = s.trim().to_string();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+
+    if let Some(raw) = wxid_from_db_dir(db_dir) {
+        let norm = normalize_wxid(&raw);
+        push_unique(norm);
+        push_unique(raw);
+    }
+    if !requested_wxid.trim().is_empty() {
+        let norm = normalize_wxid(requested_wxid);
+        push_unique(norm);
+        push_unique(requested_wxid.to_string());
+    }
+    out
+}
+
+fn derive_image_key_material(code: u32, wxid: &str) -> ImageKeyMaterial {
+    let xor_key = (code & 0xFF) as u8;
+    let digest = format!("{:x}", md5::compute(format!("{}{}", code, wxid)));
+    let mut aes_key = [0u8; 16];
+    aes_key.copy_from_slice(&digest.as_bytes()[..16]);
+    ImageKeyMaterial { aes_key, xor_key }
+}
+
+fn find_wechat_pids() -> Vec<u32> {
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
     let mut entry = PROCESSENTRY32 {
         dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
         ..Default::default()
     };
+    let mut pids = Vec::new();
+    let mut seen = HashSet::new();
 
     unsafe {
         if Process32First(snapshot, &mut entry).is_err() {
             let _ = CloseHandle(snapshot);
-            return None;
+            return pids;
         }
         loop {
             let name =
                 std::ffi::CStr::from_ptr(entry.szExeFile.as_ptr() as *const i8).to_string_lossy();
-            if name.eq_ignore_ascii_case("Weixin.exe") {
-                let pid = entry.th32ProcessID;
-                let _ = CloseHandle(snapshot);
-                return Some(pid);
+            if (name.eq_ignore_ascii_case("Weixin.exe") || name.eq_ignore_ascii_case("WeChat.exe"))
+                && seen.insert(entry.th32ProcessID)
+            {
+                pids.push(entry.th32ProcessID);
             }
             if Process32Next(snapshot, &mut entry).is_err() {
                 break;
@@ -119,11 +304,15 @@ fn find_wechat_pid() -> Option<u32> {
         }
         let _ = CloseHandle(snapshot);
     }
-    None
+    pids
 }
 
-fn scan_memory_for_key(process: HANDLE, templates: &[[u8; 16]]) -> Result<[u8; 16]> {
-    let mut seen = HashSet::<[u8; 16]>::new();
+fn scan_memory_for_key(
+    process: HANDLE,
+    templates: &[[u8; 16]],
+    writable_only: bool,
+    seen: &mut HashSet<[u8; 16]>,
+) -> Result<Option<[u8; 16]>> {
     let mut address = 0usize;
 
     loop {
@@ -142,19 +331,25 @@ fn scan_memory_for_key(process: HANDLE, templates: &[[u8; 16]]) -> Result<[u8; 1
 
         let base = mbi.BaseAddress as usize;
         let size = mbi.RegionSize;
-        if mbi.State == MEM_COMMIT && is_candidate_page(mbi.Protect.0) && size <= MAX_REGION_SIZE {
-            if let Some(aes_key) = scan_region(process, base, size, templates, &mut seen)? {
-                return Ok(aes_key);
+        if mbi.State == MEM_COMMIT
+            && is_candidate_page(mbi.Protect.0, writable_only)
+            && size <= MAX_REGION_SIZE
+        {
+            if let Some(aes_key) = scan_region(process, base, size, templates, seen)? {
+                return Ok(Some(aes_key));
             }
         }
 
-        address = base.saturating_add(size);
-        if address == 0 {
+        if size == 0 {
             break;
         }
+        let Some(next) = base.checked_add(size) else {
+            break;
+        };
+        address = next;
     }
 
-    bail!("Windows 进程内存里没有找到可验证的 V2 AES key")
+    Ok(None)
 }
 
 fn scan_region(
@@ -164,7 +359,7 @@ fn scan_region(
     templates: &[[u8; 16]],
     seen: &mut HashSet<[u8; 16]>,
 ) -> Result<Option<[u8; 16]>> {
-    let overlap = 31usize;
+    let overlap = 63usize;
     let mut offset = 0usize;
 
     while offset < size {
@@ -206,33 +401,70 @@ fn scan_candidate_buffer(
     templates: &[[u8; 16]],
     seen: &mut HashSet<[u8; 16]>,
 ) -> Option<[u8; 16]> {
-    for candidate in ascii_alnum_candidates(buf, 32) {
-        let mut key = [0u8; 16];
-        key.copy_from_slice(&candidate[..16]);
-        if seen.insert(key) && verify_aes_key(&key, templates) {
-            return Some(key);
+    // ASCII 字母数字连续段内的滑窗（不强制前后非字母数字边界）
+    let mut i = 0usize;
+    while i < buf.len() {
+        if !buf[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < buf.len() && buf[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let run = &buf[start..i];
+        if run.len() >= 16 {
+            for win in run.windows(16) {
+                let mut key = [0u8; 16];
+                key.copy_from_slice(win);
+                if seen.insert(key) && verify_aes_key(&key, templates) {
+                    return Some(key);
+                }
+            }
         }
     }
-    for candidate in ascii_alnum_candidates(buf, 16) {
-        let mut key = [0u8; 16];
-        key.copy_from_slice(candidate);
-        if seen.insert(key) && verify_aes_key(&key, templates) {
-            return Some(key);
+
+    // UTF-16LE ASCII 字母数字连续段
+    let mut j = 0usize;
+    let mut utf16_run = Vec::<u8>::with_capacity(64);
+    while j + 1 < buf.len() {
+        if buf[j].is_ascii_alphanumeric() && buf[j + 1] == 0 {
+            utf16_run.clear();
+            while j + 1 < buf.len() && buf[j].is_ascii_alphanumeric() && buf[j + 1] == 0 {
+                utf16_run.push(buf[j]);
+                j += 2;
+            }
+            if utf16_run.len() >= 16 {
+                for win in utf16_run.windows(16) {
+                    let mut key = [0u8; 16];
+                    key.copy_from_slice(win);
+                    if seen.insert(key) && verify_aes_key(&key, templates) {
+                        return Some(key);
+                    }
+                }
+            }
+        } else {
+            j += 1;
         }
     }
+
     None
 }
 
-fn is_candidate_page(protect: u32) -> bool {
+fn is_candidate_page(protect: u32, writable_only: bool) -> bool {
     if protect == PAGE_NOACCESS.0 || (protect & PAGE_GUARD.0) != 0 {
         return false;
     }
     let base = protect & !(PAGE_GUARD.0 | PAGE_NOCACHE.0 | PAGE_WRITECOMBINE.0);
-    matches!(
-        base,
-        value if value == PAGE_READWRITE.0
-            || value == PAGE_WRITECOPY.0
-            || value == PAGE_EXECUTE_READWRITE.0
-            || value == PAGE_EXECUTE_WRITECOPY.0
-    )
+    if base == PAGE_READWRITE.0
+        || base == PAGE_WRITECOPY.0
+        || base == PAGE_EXECUTE_READWRITE.0
+        || base == PAGE_EXECUTE_WRITECOPY.0
+    {
+        return true;
+    }
+    if !writable_only && (base == PAGE_READONLY.0 || base == PAGE_EXECUTE_READ.0) {
+        return true;
+    }
+    false
 }

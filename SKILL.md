@@ -1,6 +1,6 @@
 ---
 name: wx-cli
-description: "wx-cli — 从本地微信数据库查询聊天记录、联系人、会话、收藏等。用户提到微信聊天记录、联系人、消息历史、群成员、收藏内容时，使用此 skill 安装并调用 wx-cli。"
+description: "wx-cli — 本地微信 4.x 只读 CLI & 原生 Rust MCP 服务：聊天记录、CJK FTS5 检索、群聊情报、联系人承诺/关系洞察、公众号归档、媒体/表情包/存储管理与 Obsidian 个人知识库。"
 ---
 
 # wx-cli
@@ -13,7 +13,13 @@ description: "wx-cli — 从本地微信数据库查询聊天记录、联系人�
 - 微信群成员
 - 微信群昵称 / 群名片
 - 微信收藏
-- wechat history / messages / contacts
+- 微信群聊日报 / 群聊情报 / 跨群链接雷达
+- 微信未兑现承诺 / 待回复 / 关系分析 / 互动报告
+- 微信公众号文章抓取 / 日报整理
+- 微信空间占用 / 存储清理 / 表情包导出
+- 微信个人知识库 / Obsidian 导出 / 专题追踪
+- 微信 MCP Server（`wx mcp`）
+- wechat history / messages / contacts / digest / mcp
 - wx-cli
 - 帮我看看微信里
 - 搜索微信消息
@@ -27,8 +33,8 @@ description: "wx-cli — 从本地微信数据库查询聊天记录、联系人�
 
 ### macOS 新用户注意（常见误区）
 
-- **不需要关闭 SIP**
-- **不需要**预先 `codesign` / ad-hoc 重签 WeChat（默认路径不改 WeChat.app）
+- **强烈建议关闭 SIP**（推荐恢复模式 `csrutil enable --without debug` 仅关调试保护，或直接 `csrutil disable`）：现代 macOS + 官方 Hardened Runtime 微信在完整 SIP 开启时，`macOSTaskPolicy` 会同时拦截 `task_for_pid` 与 `lldb`；仅当微信本身已是 ad-hoc 签名时才可不关 SIP
+- **不建议**自行 `codesign` / ad-hoc 重签官方 WeChat（会破坏 TCC 权限并频繁弹窗；关闭 SIP 调试保护后完全无需改 WeChat.app）
 - **需要**本机 **GUI Terminal**（Terminal.app / iTerm 等），不要用 SSH 做首次 init
 - 系统若弹出「开发者工具」权限，请允许；也可到「系统设置 → 隐私与安全性 → 开发者工具」勾选终端
 
@@ -36,13 +42,32 @@ description: "wx-cli — 从本地微信数据库查询聊天记录、联系人�
 
 ## 安装
 
-源码仓库：[botiverse/wx-cli](https://github.com/botiverse/wx-cli)（当前 **private**）。
+源码与发布仓库：[jackwener/wx-cli-again](https://github.com/jackwener/wx-cli-again)（公开仓库）。
 
-### 推荐：源码构建（需仓库读权限 + SSH）
+### 推荐：一键安装脚本或预编译包
 
 ```bash
-git clone git@github.com:botiverse/wx-cli.git && cd wx-cli
-cargo build --release
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/jackwener/wx-cli-again/main/install.ps1 | iex
+```
+
+也可直接从 [Releases](https://github.com/jackwener/wx-cli-again/releases) 或 `gh` 下载：
+
+```bash
+gh release download -R jackwener/wx-cli-again -p 'wx-macos-arm64' -O ~/.local/bin/wx
+chmod +x ~/.local/bin/wx
+```
+
+### 从源码构建（体验 `main` 最新提交）
+
+```bash
+git clone https://github.com/jackwener/wx-cli-again.git && cd wx-cli-again
+cargo build --release --locked
 mkdir -p ~/.local/bin && cp target/release/wx ~/.local/bin/wx
 wx --version
 ```
@@ -50,14 +75,10 @@ wx --version
 升级已有安装：
 
 ```bash
-cd /path/to/wx-cli && git pull && cargo build --release && cp target/release/wx ~/.local/bin/wx
+cd /path/to/wx-cli-again && git pull && cargo build --release --locked && cp target/release/wx ~/.local/bin/wx
 ```
 
-### 其他
-
-- 有 `gh` 权限时：`gh release download -R botiverse/wx-cli -p 'wx-macos-arm64' -O ~/.local/bin/wx`
-- **不要**依赖公开 npm `@jackwener/wx-cli`（registry 上可能是旧版本）
-- 匿名 curl `install.sh` 在 private 仓库下会 404
+> 注：公开 npm 上的 `@jackwener/wx-cli` 可能滞后于 `main`，优先用一键脚本、Release 或源码构建。
 
 ---
 
@@ -106,6 +127,20 @@ wx key list --json
 缺关键分片时**只**推荐：`sudo wx key extract --hook-seconds 90`（等待期间点开相关聊天）。不要循环 `init --force`。
 
 ---
+
+## 意图速查路由（优先使用确定性高阶命令或原生 MCP）
+
+- **接入 MCP 客户端**：直接启动 `wx mcp`（stdio，暴露 30 个 `wx_*` 只读工具 + 5 Resources + 4 Prompts）或 `wx mcp --config` 生成配置。
+- **相对时间语法**：所有 `--since` / `--until` 均支持 `24h` / `7d` / `2w` / `30d` / `今天` / `昨天` / `前天` / `上周` / `3天前` / `YYYY-MM-DD`。
+- **快速查消息**：先 `wx index build`，之后用 `wx search "<词>" --fast --json` 毫秒级检索，再 `wx context "<会话>" --local-id <id>` 拉上下文；实时流用 `wx watch --jsonl`。
+- **群聊情报 / 跨群链接**：用 `wx digest group --since 24h --json`（自动去噪、排除群内自动日报、45m 话题分线程、交付群提权）和 `wx links --since 7d --json`。
+- **待办承诺 / 待回复 / 关系洞察**：用 `wx digest contacts --since 30d --json`、`wx relations awaiting|bonds|reactivation|leads --json`、`wx style "<联系人>" --json`。
+- **转账/文件/小程序/定量报告**：用 `wx extras money|files|mini --json` 和 `wx report --since 30d --html report.html`。
+- **联系人标签 / 共同群 / 群公告 / 撤回**：用 `wx labels`、`wx contacts --label "<标签>"`、`wx common-groups "<A>" "<B>"`、`wx common-groups --intro "<人>"`、`wx announcements`、`wx revoked`。
+- **公众号整理**：用 `wx articles list|fetch|digest|search|import-html`（`fetch` 严格校验 `mp.weixin.qq.com` 域名白名单）。
+- **媒体 / 表情包 / 空间管理**：用 `wx attachments "<会话>" --kind all` + `wx extract`、`wx media voice-list|voice|decrypt|sns`、`wx emoji list|export`、`wx storage summary|files|snapshot|diff|clean-plan|clean-apply|clean-restore|clean-verify|clean-gc`。
+- **个人知识库与交互简报**：用 `wx export -f html|obsidian|csv|jsonl --with-media --incremental`、`wx export-batch`、`wx kb init|sync|lint|report`、`wx kb topic create|scan|show|dismiss`。
+- **离线补密钥**：新分片共享旧 key 时可先尝试 `wx key reuse-local`（无需 sudo），未命中再执行 `sudo wx key extract --hook-seconds 90`。
 
 ## 命令速查
 
@@ -261,22 +296,21 @@ wx biz-articles --since 2026-05-10 --json | jq '.[].url'
 
 每条返回的字段：`account` / `account_username`（`gh_*`）/ `title` / `url`（`mp.weixin.qq.com` 链接）/ `digest` / `cover_url` / `time` + `timestamp`（文章发布时间）/ `recv_time_str` + `recv_time`（微信接收推送的时间）。多图文推送会展开为多行。
 
-### 附件提取（图片）
+### 附件提取（图片 / 视频 / 文件 / 语音）
 
-聊天里的图片本体在 `xwechat_files/<wxid>/msg/attach/...` 下加密存储（`.dat`），需要按消息所在 `message_resource.db` 的 md5 + 平台相关 image key 才能解码。两步走：
+聊天里的附件本体位于 `xwechat_files/<wxid>/msg/attach/...`、`msg/video/`、`msg/file/` 或 `message/media_*.db`，通过 `message_resource.db` 与 `hardlink.db` 解析定位。两步走：
 
 ```bash
-# 1) 先列出图片附件，拿到不透明的 attachment_id
+# 1) 列出附件，拿到不透明的 attachment_id（支持 image / video / file / voice / all）
 wx attachments "张三"
-wx attachments "AI群" --kind image -n 100
-wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
+wx attachments "AI群" --kind all --since 7d -n 100
 
-# 2) 用 attachment_id 把单个资源解密写到指定路径
+# 2) 用 attachment_id 把单个资源提取/解密写到指定路径
 wx extract <attachment_id> -o ~/Desktop/photo.jpg
-wx extract <attachment_id> -o /tmp/x.jpg --overwrite
+wx extract <attachment_id> -o /tmp/video.mp4 --overwrite
 ```
 
-`attachments` 输出每条带：`attachment_id` / `kind`（当前固定 `image`）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+`attachments` 输出每条带：`attachment_id` / `kind`（`image` / `video` / `file` / `voice`）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。
 
 `extract` 报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
 
@@ -348,20 +382,24 @@ CHAT 参数支持昵称、备注名、微信 ID，模糊匹配。不确定准确
 
 ```
 ~/.wx-cli/
-├── config.json       # 配置
-├── all_keys.json     # 数据库密钥（敏感，勿分享）
-├── daemon.sock       # Unix socket
-├── daemon.pid / .log
-└── cache/            # 解密后的数据库缓存
+├── config.json           # 配置
+├── all_keys.json         # 数据库密钥（敏感，勿分享）
+├── daemon.sock/.pid/.log # daemon IPC 与日志
+├── search_index.db       # 本地 CJK FTS5 索引
+├── cache/                # 解密缓存与公众号正文缓存
+├── storage_snapshots/    # 空间快照
+├── storage_plans/        # 安全清理计划
+├── topics/               # 跨源知识专题
+└── vault/                # Obsidian 知识库
 ```
 
 ---
 
 ## 常见问题
 
-**是不是必须关 SIP？**：不是。SIP 开着即可；init 用本机 Terminal + sudo。
+**是不是必须关 SIP？**：官方原版微信（Hardened Runtime）在现代 macOS 下**强烈建议关闭 SIP 调试保护**（`csrutil enable --without debug`）或完整关闭 SIP，否则 `task_for_pid` 与 `lldb` 大概率都被内核 `macOSTaskPolicy` 拦截；仅当微信本身已是 ad-hoc 签名时才可不关 SIP。取完密钥后日常查询不再依赖。
 
-**是不是必须 ad-hoc 重签微信？**：默认不需要。只有 SSH / 无 GUI 且 attach 失败时才考虑，且有副作用。
+**是不是必须 ad-hoc 重签微信？**：不建议。关闭 SIP 调试保护后无需改微信签名、无 TCC 副作用；只有坚持不关 SIP 且微信是官方 Hardened Runtime 时才需要考虑重签（且有明显 TCC 副作用）。
 
 **微信重启后密钥失效 / 新分片没 key**：重新运行 `sudo wx key extract --hook-seconds 90`（微信必须正在运行；等待期间点开相关聊天）。
 

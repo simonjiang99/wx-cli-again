@@ -3,6 +3,7 @@
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use crate::config;
@@ -55,7 +56,7 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
         } else {
             println!(
                 "\n存在未通过项。补密钥：{}\n\
-                 （本机 GUI Terminal + 等待时打开相关聊天；SIP 无需关闭）",
+                 （本机 GUI Terminal + 等待时打开相关聊天；官方原版微信在现代 macOS 下建议关闭 SIP 调试保护）",
                 config::RECOMMENDED_KEY_EXTRACT
             );
         }
@@ -77,7 +78,7 @@ fn run_checks() -> Vec<Check> {
         fix: Some("请先登录并保持微信运行".into()),
     });
 
-    // SIP — 非致命；状态仅供参考
+    // SIP — 非致命；现代 macOS + 官方 Hardened Runtime 微信建议关闭调试保护
     #[cfg(target_os = "macos")]
     {
         let sip = Command::new("csrutil").arg("status").output().ok();
@@ -85,10 +86,10 @@ fn run_checks() -> Vec<Check> {
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
         let detail = if text.is_empty() {
-            "未知（取钥不依赖关闭 SIP；请用本机 Terminal + sudo）".into()
+            "未知（官方 Hardened Runtime 微信在现代 macOS 下建议关闭 SIP 调试保护：csrutil enable --without debug）".into()
         } else {
             format!(
-                "{} — 取钥看 task_for_pid/TCC，不依赖关 SIP",
+                "{} — 官方 Hardened Runtime 微信在现代 macOS 下建议关闭调试保护（csrutil enable --without debug 或关闭 SIP）",
                 text.trim()
             )
         };
@@ -279,17 +280,29 @@ fn run_checks() -> Vec<Check> {
         });
     }
 
-    // daemon sock
-    let sock = config::sock_path();
+    // daemon 存活检测：通过 IPC ping 而非 socket 文件存在性。
+    // Windows 下 daemon 用 named pipe（无 sock 文件），Unix 下 socket 残留也能正确识别。
+    let daemon_alive = super::transport::is_alive();
     out.push(Check {
-        name: "daemon socket".into(),
-        ok: sock.exists(),
-        detail: if sock.exists() {
-            sock.display().to_string()
+        name: "daemon 状态".into(),
+        ok: daemon_alive,
+        detail: if daemon_alive {
+            #[cfg(unix)]
+            {
+                format!("运行中（{}）", config::sock_path().display())
+            }
+            #[cfg(windows)]
+            {
+                "运行中（\\\\.\\pipe\\wx-cli-daemon）".to_string()
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                "运行中".to_string()
+            }
         } else {
-            "未运行（首次查询会自动启动）".into()
+            "未运行（任意 wx 查询会自动启动）".into()
         },
-        fix: Some("wx sessions 或 wx daemon start".into()),
+        fix: Some("运行任意 wx 查询（如 wx sessions）自动拉起 daemon".into()),
     });
 
     out
@@ -339,16 +352,7 @@ fn format_missing_preview(items: &[scanner::MissingDb], max: usize) -> String {
 }
 
 fn find_wechat_pid() -> Option<u32> {
-    let out = Command::new("pgrep").args(["-x", "WeChat"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
+    scanner::find_wechat_pids().into_iter().next()
 }
 
 fn read_key_for(keys_path: &Path, rel: &str) -> Option<String> {
