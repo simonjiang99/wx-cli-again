@@ -117,11 +117,11 @@ enum Commands {
         /// 结束时间
         #[arg(long)]
         until: Option<String>,
-        /// 游标：只返回比该时间更旧的消息
-        #[arg(long)]
+        /// 倒序分页游标：只返回早于该时间的更旧消息（Unix 秒或日期；翻下一页，推荐用 --older-than）
+        #[arg(long, visible_alias = "older-than")]
         after: Option<String>,
-        /// 游标：只返回比该时间更新的消息
-        #[arg(long)]
+        /// 倒序分页游标：只返回晚于该时间的更新消息（Unix 秒或日期；翻上一页，推荐用 --newer-than）
+        #[arg(long, visible_alias = "newer-than")]
         before: Option<String>,
         #[arg(long = "type", value_name = "TYPE", help = MSG_TYPE_HELP, value_parser = clap_parse_msg_type)]
         msg_type: Option<String>,
@@ -146,6 +146,34 @@ enum Commands {
         #[arg(long, default_value = "10")]
         after: usize,
         /// 输出 JSON（默认 YAML）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 完整展开或列出合并转发聊天记录合集（不截断 10 条，支持嵌套与文件元数据）
+    Record {
+        /// 聊天对象名称（支持模糊匹配）
+        chat: String,
+        /// 指定合并转发消息的 local_id（留空默认取该会话最新一条合集）
+        #[arg(long)]
+        local_id: Option<i64>,
+        /// 仅列出该会话中的合并转发合集清单
+        #[arg(long)]
+        list: bool,
+        /// `--list` 时最多列出条数
+        #[arg(short = 'n', long, default_value = "20")]
+        limit: usize,
+        /// 导出格式（非 `--list` 时生效）
+        #[arg(
+            short = 'f',
+            long,
+            default_value = "markdown",
+            value_parser = ["markdown", "txt", "json", "yaml"]
+        )]
+        format: String,
+        /// 输出文件路径（省略则打印到 stdout）
+        #[arg(short = 'o', long)]
+        output: Option<String>,
+        /// 输出完整结构化 JSON（等价于 `-f json`）
         #[arg(long)]
         json: bool,
     },
@@ -1213,6 +1241,15 @@ fn dispatch(cli: Cli) -> Result<()> {
             after,
             json,
         } => extended::cmd_context(chat, local_id, timestamp, before, after, json),
+        Commands::Record {
+            chat,
+            local_id,
+            list,
+            limit,
+            format,
+            output,
+            json,
+        } => extended::cmd_record(chat, local_id, list, limit, format, output, json),
         Commands::Search {
             keyword,
             chats,
@@ -1738,6 +1775,27 @@ mod clap_msg_type_wiring_tests {
     }
 
     #[test]
+    fn history_supports_older_than_and_newer_than_cursor_aliases() {
+        let cli = Cli::try_parse_from([
+            "wx",
+            "history",
+            "Alice",
+            "--older-than",
+            "1700000000",
+            "--newer-than",
+            "1690000000",
+        ])
+        .expect("--older-than / --newer-than aliases must parse");
+        match cli.command {
+            super::Commands::History { after, before, .. } => {
+                assert_eq!(after.as_deref(), Some("1700000000"));
+                assert_eq!(before.as_deref(), Some("1690000000"));
+            }
+            _ => panic!("expected History"),
+        }
+    }
+
+    #[test]
     fn new_cli_subcommands_parse_cleanly() {
         for argv in [
             vec!["wx", "mcp", "--config"],
@@ -1748,6 +1806,9 @@ mod clap_msg_type_wiring_tests {
             vec!["wx", "common-groups", "--intro", "Alice"],
             vec!["wx", "announcements"],
             vec!["wx", "context", "Alice", "--local-id", "42"],
+            vec!["wx", "record", "Alice"],
+            vec!["wx", "record", "Alice", "--list", "-n", "10"],
+            vec!["wx", "record", "Alice", "--local-id", "42", "-f", "markdown", "-o", "out.md"],
             vec!["wx", "revoked", "--since", "7d"],
             vec!["wx", "index", "status"],
             vec!["wx", "storage", "summary", "--top", "10"],
